@@ -913,6 +913,7 @@
     let batteryLevel = null;
     let batterySupported = true;
     let printing = false;
+    let abortPrint = false;
     let manualDisconnect = false;
     let reconnecting = false;
     let showAllDevices = false;
@@ -2308,7 +2309,17 @@
 
     function updateUi() {
       els.disconnectBtn.disabled = !server;
-      els.printBtn.disabled = !server || printing || !app.items.length;
+      if (printing) {
+        els.printBtn.textContent = "Стоп";
+        els.printBtn.classList.remove("primary");
+        els.printBtn.classList.add("danger");
+        els.printBtn.disabled = abortPrint;
+      } else {
+        els.printBtn.textContent = "Печатать";
+        els.printBtn.classList.add("primary");
+        els.printBtn.classList.remove("danger");
+        els.printBtn.disabled = !server || !app.items.length;
+      }
       els.connectBtn.disabled = !!server;
       els.objectPanel.classList.toggle("hidden", !activeItem());
       els.demoBtn.classList.toggle("hidden", app.items.length > 0);
@@ -2489,18 +2500,24 @@
         await sendBytes(packet, profile);
       }
 
+      let sent = 0;
       for (let index = 0; index < rows.length; index += 1) {
+        if (abortPrint) break;
         await sendBytes(rowPacket(rows[index]), profile);
+        sent = index + 1;
         if (profile.rowPause > 0) {
           await sleep(profile.rowPause);
         }
-        if ((index + 1) % 32 === 0 || index + 1 === rows.length) {
-          setStatus(`Печать ${index + 1}/${rows.length}`, "idle");
+        if (sent % 32 === 0 || sent === rows.length) {
+          setStatus(`Печать ${sent}/${rows.length}`, "idle");
         }
-        if (profile.batchRows > 0 && (index + 1) % profile.batchRows === 0) {
-          log(`Отправлено строк: ${index + 1}/${rows.length}`);
+        if (profile.batchRows > 0 && sent % profile.batchRows === 0) {
+          log(`Отправлено строк: ${sent}/${rows.length}`);
           await sleep(profile.batchPause);
         }
+      }
+      if (abortPrint) {
+        log(`Печать прервана на строке ${sent}/${rows.length}.`);
       }
 
       const endPackets = [
@@ -2538,6 +2555,7 @@
       const rows = buildPrintBitmap().rows;
       const profile = PRINT_SPEEDS[els.printSpeedSelect.value] || PRINT_SPEEDS.safe;
       printing = true;
+      abortPrint = false;
       updateUi();
       try {
         const ready = waitForReady(Math.max(60000, rows.length * 80)).catch((err) => {
@@ -2548,6 +2566,11 @@
         log(`Печать: ${rows.length} строк, примерно ${estimatedBytes} байт, режим ${els.printSpeedSelect.value}`);
         setStatus("Печать...", "idle");
         await sendPrintJob(rows, profile);
+        if (abortPrint) {
+          settleReady();
+          if (server) setStatus(connectedStatus(), "ok");
+          return;
+        }
         await ready;
         if (!server) {
           log("Печать прервана: соединение потеряно.");
@@ -2558,8 +2581,18 @@
         log("Задание отправлено.");
       } finally {
         printing = false;
+        abortPrint = false;
         updateUi();
       }
+    }
+
+    function requestAbortPrint() {
+      if (!printing || abortPrint) return;
+      abortPrint = true;
+      els.printBtn.disabled = true;
+      els.printBtn.textContent = "Останавливаю…";
+      setStatus("Останавливаю печать…", "idle");
+      log("Останавливаю печать…");
     }
 
     function onDisconnected() {
@@ -2722,6 +2755,10 @@
 
     els.disconnectBtn.addEventListener("click", disconnectPrinter);
     els.printBtn.addEventListener("click", async () => {
+      if (printing) {
+        requestAbortPrint();
+        return;
+      }
       try {
         await printCurrentBitmap();
       } catch (err) {
