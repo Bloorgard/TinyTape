@@ -178,6 +178,14 @@
       background: #151715;
     }
 
+    .tabs-3 {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+
+    canvas.painting {
+      cursor: crosshair;
+    }
+
     .tab {
       border: 0;
       background: transparent;
@@ -597,9 +605,10 @@
       <aside class="sidebar">
         <section class="section">
           <h2 class="section-title">Содержимое</h2>
-          <div class="tabs" role="tablist">
+          <div class="tabs tabs-3" role="tablist">
             <button class="tab active" id="imageTab" type="button">Картинка</button>
             <button class="tab" id="textTab" type="button">Текст</button>
+            <button class="tab" id="drawTab" type="button">✎ Рисунок</button>
           </div>
 
           <div class="mode-panel active" id="imagePanel">
@@ -652,6 +661,38 @@
             </div>
             <button id="renderTextBtn" type="button">Добавить текст</button>
             <div class="hint">Выбранный текстовый блок редактируется этими полями наживую.</div>
+          </div>
+
+          <div class="mode-panel" id="drawPanel">
+            <button id="addDrawLayerBtn" type="button">Добавить слой</button>
+            <div class="field-row">
+              <label>
+                Инструмент
+                <select id="brushToolSelect">
+                  <option value="brush" selected>Кисть</option>
+                  <option value="eraser">Ластик</option>
+                </select>
+              </label>
+              <label>
+                Цвет
+                <select id="brushColorSelect">
+                  <option value="black" selected>Чёрный</option>
+                  <option value="white">Белый</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              Диаметр
+              <div class="range-line">
+                <input id="brushSizeInput" type="range" min="1" max="64" step="1" value="8" />
+                <span class="range-value" id="brushSizeValue">8</span>
+              </div>
+            </label>
+            <div class="button-grid">
+              <button id="undoDrawBtn" type="button">Отменить</button>
+              <button id="clearDrawBtn" type="button">Очистить слой</button>
+            </div>
+            <div class="hint" id="drawHint">Добавьте слой и рисуйте прямо на предпросмотре. Чтобы двигать слой — вкладка «Картинка».</div>
           </div>
 
           <button id="demoBtn" class="ghost" type="button">Загрузить демо</button>
@@ -833,8 +874,18 @@
       printBtn: document.getElementById("printBtn"),
       imageTab: document.getElementById("imageTab"),
       textTab: document.getElementById("textTab"),
+      drawTab: document.getElementById("drawTab"),
       imagePanel: document.getElementById("imagePanel"),
       textPanel: document.getElementById("textPanel"),
+      drawPanel: document.getElementById("drawPanel"),
+      addDrawLayerBtn: document.getElementById("addDrawLayerBtn"),
+      brushToolSelect: document.getElementById("brushToolSelect"),
+      brushColorSelect: document.getElementById("brushColorSelect"),
+      brushSizeInput: document.getElementById("brushSizeInput"),
+      brushSizeValue: document.getElementById("brushSizeValue"),
+      undoDrawBtn: document.getElementById("undoDrawBtn"),
+      clearDrawBtn: document.getElementById("clearDrawBtn"),
+      drawHint: document.getElementById("drawHint"),
       fileInput: document.getElementById("fileInput"),
       fitWidthBtn: document.getElementById("fitWidthBtn"),
       rotateBtn: document.getElementById("rotateBtn"),
@@ -900,6 +951,7 @@
         rotation: 0,
       },
       drag: null,
+      paint: null,
     };
 
     let device = null;
@@ -976,8 +1028,34 @@
       app.mode = mode;
       els.imageTab.classList.toggle("active", mode === "image");
       els.textTab.classList.toggle("active", mode === "text");
+      els.drawTab.classList.toggle("active", mode === "draw");
       els.imagePanel.classList.toggle("active", mode === "image");
       els.textPanel.classList.toggle("active", mode === "text");
+      els.drawPanel.classList.toggle("active", mode === "draw");
+      if (mode === "draw" && (!activeItem() || activeItem().kind !== "draw")) {
+        const layer = app.items.find((it) => it.kind === "draw");
+        if (layer) selectItem(layer.id);
+      }
+      updateDrawUi();
+      renderTapeToCanvas();
+    }
+
+    function activeDrawLayer() {
+      const item = activeItem();
+      return app.mode === "draw" && item && item.kind === "draw" ? item : null;
+    }
+
+    function updateDrawUi() {
+      const layer = activeDrawLayer();
+      els.undoDrawBtn.disabled = !layer || !layer.undo || !layer.undo.length;
+      els.clearDrawBtn.disabled = !layer;
+      els.brushSizeValue.textContent = els.brushSizeInput.value;
+      if (els.preview) els.preview.classList.toggle("painting", !!layer);
+      if (els.drawHint) {
+        els.drawHint.textContent = layer
+          ? "Рисуйте прямо на предпросмотре. Чтобы двигать слой — вкладка «Картинка»."
+          : "Добавьте слой рисунка, чтобы начать. Он станет обычным объектом в списке.";
+      }
     }
 
     function activeItem() {
@@ -1053,6 +1131,7 @@
       syncActiveItem();
       renderObjectList();
       renderTapeToCanvas();
+      updateDrawUi();
     }
 
     function renderObjectList() {
@@ -2115,6 +2194,95 @@
       els.textPlateSelect.value = item.plate === false ? "off" : "on";
     }
 
+    const DRAW_UNDO_LIMIT = 12;
+
+    function addDrawLayer() {
+      const height = clamp(Math.round(app.paperHeight) || 384, 120, 6000);
+      const canvas = document.createElement("canvas");
+      canvas.width = PRINT_WIDTH;
+      canvas.height = height;
+      const item = addItem(canvas, "Рисунок", "draw");
+      item.scale = 1;
+      item.x = 0;
+      item.y = 0;
+      item.undo = [];
+      setMode("draw");
+      syncActiveItem();
+      renderObjectList();
+      renderTapeToCanvas();
+      log(`Слой рисунка добавлен: ${PRINT_WIDTH}x${height}`);
+      return item;
+    }
+
+    function pushDrawUndo(layer) {
+      const ctx = layer.canvas.getContext("2d", { willReadFrequently: true });
+      layer.undo = layer.undo || [];
+      layer.undo.push(ctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height));
+      if (layer.undo.length > DRAW_UNDO_LIMIT) layer.undo.shift();
+    }
+
+    function layerLocalPoint(layer, point) {
+      const scale = layer.scale || 1;
+      return {
+        x: (point.x - layer.x) / scale,
+        y: (point.y - layer.y) / scale,
+      };
+    }
+
+    function paintSegment(layer, from, to) {
+      const ctx = layer.canvas.getContext("2d", { willReadFrequently: true });
+      const diameter = Math.max(1, Number(els.brushSizeInput.value) || 8) / (layer.scale || 1);
+      const eraser = els.brushToolSelect.value === "eraser";
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = diameter;
+      if (eraser) {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.strokeStyle = "rgba(0,0,0,1)";
+        ctx.fillStyle = "rgba(0,0,0,1)";
+      } else {
+        ctx.globalCompositeOperation = "source-over";
+        const color = els.brushColorSelect.value === "white" ? "#fff" : "#000";
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+      }
+      if (from.x === to.x && from.y === to.y) {
+        ctx.beginPath();
+        ctx.arc(to.x, to.y, diameter / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function undoDraw() {
+      const layer = activeDrawLayer();
+      if (!layer || !layer.undo || !layer.undo.length) return;
+      const ctx = layer.canvas.getContext("2d", { willReadFrequently: true });
+      ctx.putImageData(layer.undo.pop(), 0, 0);
+      layer.analysis = null;
+      updateDrawUi();
+      renderObjectList();
+      renderTapeToCanvas();
+    }
+
+    function clearDrawLayer() {
+      const layer = activeDrawLayer();
+      if (!layer) return;
+      pushDrawUndo(layer);
+      const ctx = layer.canvas.getContext("2d", { willReadFrequently: true });
+      ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
+      layer.analysis = null;
+      updateDrawUi();
+      renderObjectList();
+      renderTapeToCanvas();
+    }
+
     function fitWidth() {
       if (!app.sourceCanvas) return;
       app.image.rotation = 0;
@@ -2672,6 +2840,18 @@
     }
 
     els.preview.addEventListener("pointerdown", (event) => {
+      const layer = activeDrawLayer();
+      if (layer) {
+        event.preventDefault();
+        try { els.preview.setPointerCapture(event.pointerId); } catch {}
+        pushDrawUndo(layer);
+        const local = layerLocalPoint(layer, canvasPoint(event));
+        paintSegment(layer, local, local);
+        app.paint = { pointerId: event.pointerId, last: local };
+        updateDrawUi();
+        scheduleRender();
+        return;
+      }
       if (!app.items.length) return;
       const point = canvasPoint(event);
       const picked = itemAtPoint(point);
@@ -2683,7 +2863,7 @@
       }
       const item = activeItem();
       if (!item) return;
-      els.preview.setPointerCapture(event.pointerId);
+      try { els.preview.setPointerCapture(event.pointerId); } catch {}
       els.preview.classList.add("dragging");
       app.drag = {
         pointerId: event.pointerId,
@@ -2695,6 +2875,15 @@
     });
 
     els.preview.addEventListener("pointermove", (event) => {
+      if (app.paint && app.paint.pointerId === event.pointerId) {
+        const layer = activeDrawLayer();
+        if (!layer) return;
+        const local = layerLocalPoint(layer, canvasPoint(event));
+        paintSegment(layer, app.paint.last, local);
+        app.paint.last = local;
+        scheduleRender();
+        return;
+      }
       if (!app.drag || app.drag.pointerId !== event.pointerId) return;
       const item = activeItem();
       if (!item) return;
@@ -2705,7 +2894,17 @@
       scheduleRender();
     });
 
+    function stopDraw(event) {
+      if (!app.paint || app.paint.pointerId !== event.pointerId) return;
+      app.paint = null;
+      const layer = activeDrawLayer();
+      if (layer) layer.analysis = null;
+      renderObjectList();
+      renderTapeToCanvas();
+    }
+
     function stopDrag(event) {
+      stopDraw(event);
       if (!app.drag || app.drag.pointerId !== event.pointerId) return;
       app.drag = null;
       els.preview.classList.remove("dragging");
@@ -2771,6 +2970,13 @@
 
     els.imageTab.addEventListener("click", () => setMode("image"));
     els.textTab.addEventListener("click", () => setMode("text"));
+    els.drawTab.addEventListener("click", () => setMode("draw"));
+    els.addDrawLayerBtn.addEventListener("click", addDrawLayer);
+    els.brushToolSelect.addEventListener("change", updateDrawUi);
+    els.brushColorSelect.addEventListener("change", updateDrawUi);
+    els.brushSizeInput.addEventListener("input", updateDrawUi);
+    els.undoDrawBtn.addEventListener("click", undoDraw);
+    els.clearDrawBtn.addEventListener("click", clearDrawLayer);
     els.layoutViewBtn.addEventListener("click", () => {
       app.previewMode = "layout";
       renderTapeToCanvas();
