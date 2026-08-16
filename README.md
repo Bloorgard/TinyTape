@@ -1,3 +1,5 @@
+
+
 # TinyTape
 
 Browser-based editor and Web Bluetooth printer client for small 384 px BLE thermal printers.
@@ -57,7 +59,7 @@ Opening `index.html` directly as a local file is not recommended.
 
 ## Run Locally
 
-From this folder:
+From the folder containing `index.html`:
 
 ```bash
 python3 -m http.server 8000 --bind 127.0.0.1
