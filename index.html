@@ -823,8 +823,8 @@
           <label>
             Нагрев
             <div class="range-line">
-              <input id="energyInput" type="range" min="12000" max="65535" step="1" value="40000" />
-              <span class="range-value" id="energyValue">40000</span>
+              <input id="energyInput" type="range" min="0" max="100" step="1" value="75" />
+              <span class="range-value" id="energyValue">75%</span>
             </div>
           </label>
           <label>
@@ -860,6 +860,8 @@
     const BATTERY_SERVICE = 0x180f;
     const BATTERY_CHAR = 0x2a19;
     const FLOW_TIMEOUT = 60000;
+    const FLAG_PAUSE = 0x10;
+    const FLAG_BUSY = 0x80;
     const PRINT_SPEEDS = {
       short: { chunkSize: 100, chunkPause: 14, rowPause: 4, batchRows: 0, batchPause: 0 },
       safe: { chunkSize: 60, chunkPause: 18, rowPause: 16, batchRows: 48, batchPause: 420 },
@@ -1289,8 +1291,7 @@
       els.thresholdGroup.classList.toggle("hidden", !thresholdMatters());
       els.contrastValue.textContent = els.contrastInput.value;
       els.brightnessValue.textContent = els.brightnessInput.value;
-      const energyPct = Math.round((Number(els.energyInput.value) - 12000) / (65535 - 12000) * 100);
-      els.energyValue.textContent = `${energyPct}%`;
+      els.energyValue.textContent = `${els.energyInput.value}%`;
       els.scaleInput.value = String(widthPct);
       els.bitmapInfo.textContent = `${PRINT_WIDTH} x ${app.paperHeight} px ≈ ${Math.round(app.paperHeight / 8)} мм`;
       const count = app.items.length;
@@ -1335,10 +1336,18 @@
     }
 
     function cmdSetEnergy(value) {
-      return buildPacket(0xaf, [(value >> 8) & 0xff, value & 0xff]);
+      // Младший байт первым — так нагрев читает MX10.
+      return buildPacket(0xaf, [value & 0xff, (value >> 8) & 0xff]);
     }
 
-    function cmdApplyEnergy() {
+    // Бумага темнеет от удвоений нагрева и только до 0x8000 — выше разницы
+    // на отпечатке нет. 0% = 0x0800, 75% = 0x4000, 100% = 0x8000.
+    function heatToEnergy(percent) {
+      return Math.round(0x0800 * 16 ** (percent / 100));
+    }
+
+    function cmdPrintMode() {
+      // 1 — «текст». В режиме «картинка» (0) MX10 смазывает шахматку 1 px в полосы.
       return buildPacket(0xbe, [0x01]);
     }
 
@@ -1592,8 +1601,7 @@
         }
       }
 
-      const heatNorm = (Number(els.energyInput.value) - 12000) / (65535 - 12000);
-      const spread = 0.45 + heatNorm * 1.7;
+      const spread = 0.45 + Number(els.energyInput.value) / 100 * 1.2;
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
       const image = ctx.createImageData(w, h);
       for (let i = 0; i < n; i += 1) {
@@ -1619,6 +1627,56 @@
         value = 255 * Math.pow(clamp(value, 0, 255) / 255, gamma);
       }
       return clamp(Math.round(value), 0, 255);
+    }
+
+    // Точки на бумаге расплываются, и тени сливаются в чёрное. Пары сняты с
+    // отпечатков MX10 (Floyd–Steinberg, нагрев 75%): доля чёрных точек в
+    // растре → какая темнота вышла на бумаге. Таблица обращает эту зависимость,
+    // чистые чёрный и белый остаются на месте.
+    const PRINT_TONE = [
+      [0, 0], [0.05, 0.06], [0.16, 0.17], [0.28, 0.36], [0.39, 0.5], [0.5, 0.64],
+      [0.61, 0.785], [0.72, 0.905], [0.84, 0.965], [0.95, 0.99], [1, 1],
+    ];
+    const TONE_LUT = Uint8Array.from({ length: 256 }, (_, value) => {
+      const dark = 1 - value / 255;
+      const k = Math.max(1, PRINT_TONE.findIndex(([, printed]) => printed >= dark));
+      const [dots0, printed0] = PRINT_TONE[k - 1];
+      const [dots1, printed1] = PRINT_TONE[k];
+      const dots = dots0 + (dots1 - dots0) * (dark - printed0) / (printed1 - printed0);
+      return Math.round(255 * (1 - dots));
+    });
+    // Только растры из отдельных точек: крупные пятна и линии расплываются меньше.
+    const TONE_MODES = new Set([
+      "floyd-steinberg", "fs-serpentine", "atkinson", "jjn", "stucki",
+      "bayer4", "bayer8", "bluenoise", "riemersma",
+    ]);
+
+    function correctTone(values, w, h) {
+      const out = Uint8Array.from(values);
+      for (let y = 0; y < h; y += 1) {
+        const up = y > 0 ? -w : 0;
+        const down = y < h - 1 ? w : 0;
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const v = values[i];
+          if (v === 0 || v === 255) continue;
+          const left = x > 0 ? -1 : 0;
+          const right = x < w - 1 ? 1 : 0;
+          let min = v;
+          let max = v;
+          for (let row = i + up; row <= i + down; row += w) {
+            for (let k = row + left; k <= row + right; k += 1) {
+              const near = values[k];
+              if (near < min) min = near;
+              if (near > max) max = near;
+            }
+          }
+          // Резкий перепад рядом — край буквы или линии. Его не осветляем, иначе
+          // мелкий текст истончится.
+          if (max - min <= 128) out[i] = TONE_LUT[v];
+        }
+      }
+      return out;
     }
 
     function applyThreshold(values, threshold) {
@@ -1979,13 +2037,26 @@
       };
     }
 
+    function itemAnalysis(item) {
+      return item.analysis || (item.analysis = analyzeCanvas(item.canvas));
+    }
+
+    function isBlackAndWhite(analysis) {
+      return analysis.separability > 0.8 && analysis.midtoneShare < 0.12;
+    }
+
+    function needsToneCorrection(item, mode) {
+      if (item.kind !== "image" || !TONE_MODES.has(mode)) return false;
+      return !isBlackAndWhite(itemAnalysis(item));
+    }
+
     function autoChoose(item) {
       const globalThreshold = Number(els.thresholdInput.value) || 160;
       if (item.kind === "text") {
         return { mode: "threshold", threshold: globalThreshold, auto: "порог (текст)" };
       }
-      const a = item.analysis || (item.analysis = analyzeCanvas(item.canvas));
-      if (a.separability > 0.8 && a.midtoneShare < 0.12) {
+      const a = itemAnalysis(item);
+      if (isBlackAndWhite(a)) {
         return { mode: "threshold", threshold: a.threshold, auto: `порог ${a.threshold} (Оцу)` };
       }
       if (a.meanGradient < 12) {
@@ -2078,7 +2149,8 @@
           values[p] = adjustedLuminance(data[i], data[i + 1], data[i + 2]);
         }
         const { mode, threshold } = resolveDither(item);
-        const itemBits = ditherBits(values, bw, bh, mode, threshold);
+        const tones = needsToneCorrection(item, mode) ? correctTone(values, bw, bh) : values;
+        const itemBits = ditherBits(tones, bw, bh, mode, threshold);
         for (let y = 0; y < bh; y += 1) {
           const rowBase = (minY + y) * w + minX;
           for (let x = 0; x < bw; x += 1) {
@@ -2432,14 +2504,13 @@
 
     function currentParams() {
       const alg = els.ditherSelect.selectedOptions[0].textContent.trim();
-      const heatPct = Math.round((Number(els.energyInput.value) - 12000) / (65535 - 12000) * 100);
       const mode = els.printSpeedSelect.selectedOptions[0].textContent.trim();
       return {
         alg,
         threshold: els.thresholdInput.value,
         contrast: els.contrastInput.value,
         brightness: els.brightnessInput.value,
-        heatPct,
+        heatPct: els.energyInput.value,
         mode,
       };
     }
@@ -2740,12 +2811,14 @@
       const hex = Array.from(value, (b) => b.toString(16).padStart(2, "0")).join(" ");
       log(`Notify: ${hex}`);
       if (value[0] !== 0x51 || value[1] !== 0x78 || value[2] !== 0xae || value[3] !== 0x01) return;
-      if (value[6] === 0x10) {
+      // Байт состояния — набор флагов: пауза может прийти вместе с «батарея садится».
+      const flags = value[6];
+      if (flags & FLAG_PAUSE) {
         pauseFlow();
-      } else if (value[6] === 0x00) {
-        resumeFlow();
-        settleReady();
+        return;
       }
+      resumeFlow();
+      if (!(flags & FLAG_BUSY)) settleReady();
     }
 
     // Принтер сам сообщает, что буфер полон, и потом — что можно продолжать.
@@ -2792,8 +2865,8 @@
       const startPackets = [
         cmdGetState(),
         cmdSetQuality(),
-        cmdSetEnergy(clamp(Number(els.energyInput.value) || 40000, 12000, 0xffff)),
-        cmdApplyEnergy(),
+        cmdSetEnergy(heatToEnergy(Number(els.energyInput.value))),
+        cmdPrintMode(),
         cmdLatticeStart(),
       ];
       for (const packet of startPackets) {
