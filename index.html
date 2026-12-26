@@ -859,7 +859,7 @@
     const TEAR_OFF_FEED = 40;
     const BATTERY_SERVICE = 0x180f;
     const BATTERY_CHAR = 0x2a19;
-    const READY_NOTIFICATION = new Uint8Array([0x51, 0x78, 0xae, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff]);
+    const FLOW_TIMEOUT = 60000;
     const PRINT_SPEEDS = {
       short: { chunkSize: 100, chunkPause: 14, rowPause: 4, batchRows: 0, batchPause: 0 },
       safe: { chunkSize: 60, chunkPause: 18, rowPause: 16, batchRows: 48, batchPause: 420 },
@@ -962,6 +962,8 @@
     let readyReject = null;
     let readyPromise = null;
     let currentBitmap = null;
+    let flowPause = null;
+    let flowResume = null;
     let batteryLevel = null;
     let batterySupported = true;
     let printing = false;
@@ -1095,28 +1097,38 @@
     }
 
     function nextInsertY() {
-      if (!app.items.length) return 0;
-      return app.items.reduce((max, item) => {
-        return Math.max(max, item.y + item.canvas.height * item.scale);
-      }, 0) + 18;
+      return app.items.length ? contentBottom() + 18 : 0;
     }
 
     function contentBottom() {
-      let bottom = 0;
-      for (const item of app.items) {
-        const drawW = item.canvas.width * item.scale;
-        const drawH = item.canvas.height * item.scale;
-        const rad = item.rotation * Math.PI / 180;
-        const boundH = drawW * Math.abs(Math.sin(rad)) + drawH * Math.abs(Math.cos(rad));
-        bottom = Math.max(bottom, item.y + drawH / 2 + boundH / 2);
-      }
-      return bottom;
+      return app.items.reduce((bottom, item) => {
+        const box = itemBox(item);
+        return Math.max(bottom, box.y + box.boundH);
+      }, 0);
+    }
+
+    function setTapeHeight(height) {
+      app.paperHeight = clamp(Math.ceil(height), 40, 6000);
+      els.paperHeightInput.value = String(app.paperHeight);
     }
 
     function fitTapeToContent() {
-      if (!app.items.length) return;
-      app.paperHeight = clamp(Math.ceil(contentBottom()), 40, 6000);
-      els.paperHeightInput.value = String(app.paperHeight);
+      if (app.items.length) setTapeHeight(contentBottom());
+    }
+
+    // Меняет объект так, чтобы лента его не обрезала. Пустое место,
+    // добавленное вручную, остаётся; лента впритык идёт за содержимым.
+    function changeWithTape(change) {
+      const tight = app.paperHeight <= Math.max(40, contentBottom());
+      change();
+      setTapeHeight(tight ? contentBottom() : Math.max(app.paperHeight, contentBottom()));
+    }
+
+    // Поворачивает вокруг верхнего края: объект не уезжает выше ленты.
+    function setRotation(item, rotation) {
+      const top = itemBox(item).y;
+      item.rotation = rotation;
+      item.y += top - itemBox(item).y;
     }
 
     function selectItem(id) {
@@ -1360,21 +1372,115 @@
       return buildPacket(0xa2, Uint8Array.from(rowBytes));
     }
 
+    // Место объекта на ленте в целых точках печати: дробный сдвиг или размер
+    // размывает тонкие линии. Поворот бывает только кратным 90°.
+    function itemBox(item) {
+      const w = Math.max(1, Math.round(item.canvas.width * item.scale));
+      const h = Math.max(1, Math.round(item.canvas.height * item.scale));
+      const turned = item.rotation % 180 !== 0;
+      const boundW = turned ? h : w;
+      const boundH = turned ? w : h;
+      const cx = item.x + item.canvas.width * item.scale / 2;
+      const cy = item.y + item.canvas.height * item.scale / 2;
+      return { w, h, boundW, boundH, x: Math.round(cx - boundW / 2), y: Math.round(cy - boundH / 2) };
+    }
+
+    // drawImage при сильном уменьшении пропускает пиксели, поэтому усредняем
+    // по площади сами (цвет — с учётом прозрачности).
+    function downscaleArea(source, w, h) {
+      const srcW = source.width;
+      const srcH = source.height;
+      const data = source.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, srcW, srcH).data;
+      const split = (size, target) => {
+        const index = new Int32Array(size);
+        const near = new Float32Array(size);
+        const far = new Float32Array(size);
+        for (let i = 0; i < size; i += 1) {
+          const start = i * target / size;
+          const end = (i + 1) * target / size;
+          const cell = Math.floor(start);
+          index[i] = cell;
+          near[i] = Math.min(end, cell + 1) - start;
+          far[i] = cell + 1 < target ? Math.max(0, end - cell - 1) : 0;
+        }
+        return { index, near, far };
+      };
+      const cols = split(srcW, w);
+      const rows = split(srcH, h);
+      const sum = new Float32Array(w * h * 4);
+      const line = new Float32Array(w * 4);
+      const addLine = (row, weight) => {
+        const base = row * w * 4;
+        for (let i = 0; i < line.length; i += 1) sum[base + i] += line[i] * weight;
+      };
+      for (let y = 0, p = 0; y < srcH; y += 1) {
+        line.fill(0);
+        for (let x = 0; x < srcW; x += 1, p += 4) {
+          const alpha = data[p + 3];
+          if (!alpha) continue;
+          const i = cols.index[x] * 4;
+          const near = cols.near[x] * alpha;
+          line[i] += data[p] * near;
+          line[i + 1] += data[p + 1] * near;
+          line[i + 2] += data[p + 2] * near;
+          line[i + 3] += near;
+          const far = cols.far[x] * alpha;
+          if (far) {
+            line[i + 4] += data[p] * far;
+            line[i + 5] += data[p + 1] * far;
+            line[i + 6] += data[p + 2] * far;
+            line[i + 7] += far;
+          }
+        }
+        addLine(rows.index[y], rows.near[y]);
+        if (rows.far[y]) addLine(rows.index[y] + 1, rows.far[y]);
+      }
+
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const image = ctx.createImageData(w, h);
+      for (let i = 0; i < sum.length; i += 4) {
+        const alpha = sum[i + 3];
+        if (!alpha) continue;
+        image.data[i] = sum[i] / alpha;
+        image.data[i + 1] = sum[i + 1] / alpha;
+        image.data[i + 2] = sum[i + 2] / alpha;
+        image.data[i + 3] = alpha;
+      }
+      ctx.putImageData(image, 0, 0);
+      return canvas;
+    }
+
+    function scaledSource(item, w, h) {
+      const source = item.canvas;
+      if (w >= source.width || h > source.height) return source;
+      // Слой рисунка меняется на месте, его запоминать нельзя.
+      if (item.kind === "draw") return downscaleArea(source, w, h);
+      const cached = item.scaled;
+      if (cached && cached.source === source && cached.canvas.width === w && cached.canvas.height === h) {
+        return cached.canvas;
+      }
+      const canvas = downscaleArea(source, w, h);
+      item.scaled = { source, canvas };
+      return canvas;
+    }
+
+    function drawItem(ctx, item, box, offsetX = 0, offsetY = 0) {
+      ctx.save();
+      ctx.translate(box.x - offsetX + box.boundW / 2, box.y - offsetY + box.boundH / 2);
+      ctx.rotate(item.rotation * Math.PI / 180);
+      ctx.drawImage(scaledSource(item, box.w, box.h), -box.w / 2, -box.h / 2, box.w, box.h);
+      ctx.restore();
+    }
+
     function drawLayout(ctx, canvas) {
       ctx.imageSmoothingEnabled = true;
       ctx.fillStyle = "#fbf7ea";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      for (const item of app.items) {
-        const source = item.canvas;
-        const drawW = source.width * item.scale;
-        const drawH = source.height * item.scale;
-        ctx.save();
-        ctx.translate(item.x + drawW / 2, item.y + drawH / 2);
-        ctx.rotate(item.rotation * Math.PI / 180);
-        ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
-        ctx.restore();
-      }
+      for (const item of app.items) drawItem(ctx, item, itemBox(item));
     }
 
     function renderTapeToCanvas() {
@@ -1401,10 +1507,11 @@
     function drawSelectionOverlay(ctx) {
       const item = activeItem();
       if (!item) return;
-      const drawW = item.canvas.width * item.scale;
-      const drawH = item.canvas.height * item.scale;
+      const box = itemBox(item);
+      const drawW = box.w;
+      const drawH = box.h;
       ctx.save();
-      ctx.translate(item.x + drawW / 2, item.y + drawH / 2);
+      ctx.translate(box.x + box.boundW / 2, box.y + box.boundH / 2);
       ctx.rotate(item.rotation * Math.PI / 180);
       ctx.setLineDash([7, 5]);
       ctx.lineWidth = 4;
@@ -1806,7 +1913,8 @@
       let sumB = 0;
       let wB = 0;
       let maxVar = 0;
-      let threshold = 127;
+      let first = 127;
+      let last = 127;
       for (let i = 0; i < 256; i += 1) {
         wB += hist[i];
         if (!wB) continue;
@@ -1818,9 +1926,15 @@
         const v = wB * wF * (mB - mF) * (mB - mF);
         if (v > maxVar) {
           maxVar = v;
-          threshold = i;
+          first = i;
+          last = i;
+        } else if (v === maxVar) {
+          last = i;
         }
       }
+      // Между «тёмным» и «светлым» часто пустой промежуток с одинаковой
+      // оценкой — берём его середину. +1, потому что чёрное — строго ниже порога.
+      const threshold = Math.floor((first + last) / 2) + 1;
       const mean = sum / total;
       let totalVar = 0;
       for (let i = 0; i < 256; i += 1) totalVar += hist[i] * (i - mean) * (i - mean);
@@ -1936,19 +2050,11 @@
       const h = app.paperHeight;
       const bits = new Uint8Array(w * h);
       for (const item of app.items) {
-        const drawW = item.canvas.width * item.scale;
-        const drawH = item.canvas.height * item.scale;
-        const rad = item.rotation * Math.PI / 180;
-        const cos = Math.abs(Math.cos(rad));
-        const sin = Math.abs(Math.sin(rad));
-        const boundW = drawW * cos + drawH * sin;
-        const boundH = drawW * sin + drawH * cos;
-        const cx = item.x + drawW / 2;
-        const cy = item.y + drawH / 2;
-        const minX = Math.max(0, Math.floor(cx - boundW / 2));
-        const minY = Math.max(0, Math.floor(cy - boundH / 2));
-        const maxX = Math.min(w, Math.ceil(cx + boundW / 2));
-        const maxY = Math.min(h, Math.ceil(cy + boundH / 2));
+        const box = itemBox(item);
+        const minX = Math.max(0, box.x);
+        const minY = Math.max(0, box.y);
+        const maxX = Math.min(w, box.x + box.boundW);
+        const maxY = Math.min(h, box.y + box.boundH);
         const bw = maxX - minX;
         const bh = maxY - minY;
         if (bw <= 0 || bh <= 0) continue;
@@ -1958,9 +2064,7 @@
         patch.height = bh;
         const pctx = patch.getContext("2d", { willReadFrequently: true });
         pctx.imageSmoothingEnabled = true;
-        pctx.translate(cx - minX, cy - minY);
-        pctx.rotate(rad);
-        pctx.drawImage(item.canvas, -drawW / 2, -drawH / 2, drawW, drawH);
+        drawItem(pctx, item, box, minX, minY);
 
         const data = pctx.getImageData(0, 0, bw, bh).data;
         const values = new Uint8Array(bw * bh);
@@ -1997,16 +2101,17 @@
         const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
         const maxSourceWidth = 1800;
         const scale = Math.min(1, maxSourceWidth / bitmap.width);
-        const width = Math.max(1, Math.round(bitmap.width * scale));
-        const height = Math.max(1, Math.round(bitmap.height * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
+        let canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         ctx.fillStyle = "#fff";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(bitmap, 0, 0, width, height);
+        ctx.drawImage(bitmap, 0, 0);
         bitmap.close();
+        if (scale < 1) {
+          canvas = downscaleArea(canvas, maxSourceWidth, Math.max(1, Math.round(canvas.height * scale)));
+        }
 
         setMode("image");
         const item = addItem(canvas, file.name, "image");
@@ -2093,11 +2198,20 @@
         let line = "";
         for (const word of words) {
           const test = line ? `${line} ${word}` : word;
-          if (pctx.measureText(test).width > maxWidth && line) {
-            lines.push(line);
-            line = word;
-          } else {
+          if (pctx.measureText(test).width <= maxWidth) {
             line = test;
+            continue;
+          }
+          if (line) lines.push(line);
+          line = "";
+          // Слово длиннее строки (например, ссылка) переносим по символам.
+          for (const char of word) {
+            if (line && pctx.measureText(line + char).width > maxWidth) {
+              lines.push(line);
+              line = char;
+            } else {
+              line += char;
+            }
           }
         }
         lines.push(line);
@@ -2175,8 +2289,10 @@
       if (!item || item.kind !== "text" || item.text == null) return;
       const params = textParamsFromInputs();
       if (!params.text.trim()) return;
-      Object.assign(item, params);
-      item.canvas = buildTextCanvas(params);
+      changeWithTape(() => {
+        Object.assign(item, params);
+        item.canvas = buildTextCanvas(params);
+      });
       item.name = textName(params.text);
       item.analysis = null;
       syncActiveItem();
@@ -2285,7 +2401,7 @@
 
     function fitWidth() {
       if (!app.sourceCanvas) return;
-      app.image.rotation = 0;
+      setRotation(app.image, 0);
       app.image.scale = PRINT_WIDTH / app.sourceCanvas.width;
       app.image.x = 0;
       fitTapeToContent();
@@ -2304,7 +2420,7 @@
 
     function rotateContent() {
       if (!app.sourceCanvas) return;
-      app.image.rotation = (app.image.rotation + 90) % 360;
+      changeWithTape(() => setRotation(app.image, (app.image.rotation + 90) % 360));
       const drawW = app.sourceCanvas.width * app.image.scale;
       app.image.x = (PRINT_WIDTH - drawW) / 2;
       syncActiveItem();
@@ -2623,11 +2739,26 @@
       const value = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
       const hex = Array.from(value, (b) => b.toString(16).padStart(2, "0")).join(" ");
       log(`Notify: ${hex}`);
-      if (value.length === READY_NOTIFICATION.length && READY_NOTIFICATION.every((b, i) => value[i] === b)) {
+      if (value[0] !== 0x51 || value[1] !== 0x78 || value[2] !== 0xae || value[3] !== 0x01) return;
+      if (value[6] === 0x10) {
+        pauseFlow();
+      } else if (value[6] === 0x00) {
+        resumeFlow();
         settleReady();
-      } else if (value.length && value[0] === 0x51 && value[1] === 0x78 && value[2] === 0xae && value[3] === 0x01) {
-        if (value[6] === 0x00) settleReady();
       }
+    }
+
+    // Принтер сам сообщает, что буфер полон, и потом — что можно продолжать.
+    function pauseFlow() {
+      if (flowPause) return;
+      flowPause = new Promise((resolve) => { flowResume = resolve; });
+    }
+
+    function resumeFlow() {
+      if (!flowPause) return;
+      flowResume();
+      flowPause = null;
+      flowResume = null;
     }
 
     function settleReady() {
@@ -2648,6 +2779,7 @@
 
     async function sendBytes(bytes, profile) {
       for (let offset = 0; offset < bytes.length; offset += profile.chunkSize) {
+        while (flowPause) await withTimeout(flowPause, FLOW_TIMEOUT, "Принтер не снял паузу за 60 секунд");
         const chunk = bytes.slice(offset, Math.min(bytes.length, offset + profile.chunkSize));
         await writeChunk(chunk);
         if (profile.chunkPause > 0) {
@@ -2748,6 +2880,7 @@
         setStatus(connectedStatus(), "ok");
         log("Задание отправлено.");
       } finally {
+        settleReady();
         printing = false;
         abortPrint = false;
         updateUi();
@@ -2767,6 +2900,7 @@
       server = null;
       writeChar = null;
       notifyChar = null;
+      resumeFlow();
       if (readyReject) readyReject(new Error("Соединение потеряно"));
       readyResolve = null;
       readyReject = null;
@@ -2871,6 +3005,7 @@
         startY: point.y,
         imageX: item.x,
         imageY: item.y,
+        paperHeight: app.paperHeight,
       };
     });
 
@@ -2890,6 +3025,7 @@
       const point = canvasPoint(event);
       item.x = app.drag.imageX + point.x - app.drag.startX;
       item.y = app.drag.imageY + point.y - app.drag.startY;
+      setTapeHeight(Math.max(app.paperHeight, contentBottom()));
       syncActiveItem();
       scheduleRender();
     });
@@ -2906,6 +3042,11 @@
     function stopDrag(event) {
       stopDraw(event);
       if (!app.drag || app.drag.pointerId !== event.pointerId) return;
+      // Лента выросла во время перетаскивания — убираем лишнее.
+      if (app.paperHeight !== app.drag.paperHeight) {
+        setTapeHeight(Math.max(app.drag.paperHeight, contentBottom()));
+        scheduleRender();
+      }
       app.drag = null;
       els.preview.classList.remove("dragging");
     }
@@ -2923,9 +3064,11 @@
       const nextScale = clamp(item.scale * factor, 0.1, 3);
       const cx = item.x + item.canvas.width * item.scale / 2;
       const cy = item.y + item.canvas.height * item.scale / 2;
-      item.scale = nextScale;
-      item.x = cx - item.canvas.width * nextScale / 2;
-      item.y = cy - item.canvas.height * nextScale / 2;
+      changeWithTape(() => {
+        item.scale = nextScale;
+        item.x = cx - item.canvas.width * nextScale / 2;
+        item.y = cy - item.canvas.height * nextScale / 2;
+      });
       syncActiveItem();
       scheduleRender();
     }, { passive: false });
@@ -3049,8 +3192,12 @@
       if (!item) return;
       const newScale = Number(els.scaleInput.value) / 100 * PRINT_WIDTH / item.canvas.width;
       const cx = item.x + item.canvas.width * item.scale / 2;
-      item.scale = newScale;
-      item.x = cx - item.canvas.width * newScale / 2;
+      changeWithTape(() => {
+        const top = itemBox(item).y;
+        item.scale = newScale;
+        item.x = cx - item.canvas.width * newScale / 2;
+        item.y += top - itemBox(item).y;
+      });
       syncActiveItem();
       scheduleRender();
     });
